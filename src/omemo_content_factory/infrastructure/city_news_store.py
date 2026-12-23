@@ -11,7 +11,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
-from omemo_content_factory.application.city_news import NewsScript, PlanError, decode_news
+from omemo_content_factory.application.city_news import (
+    NewsScript,
+    PlanError,
+    RevokedSourceError,
+    decode_news,
+)
 
 _ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}-[0-9a-f]{24}")
 
@@ -80,6 +85,30 @@ class PilotStore:
     def invalidate(self, run_id: str, reason: str) -> None:
         with self.edit(run_id) as record:
             record.state["invalidated"] = reason
+
+    def revoke(self, notice: RevokedSourceError) -> tuple[str, ...]:
+        # The operator imported this fixture explicitly; a matching ID alone is not proof.
+        # Only the exact source snapshot in the active city/story can invalidate that issue.
+        with closing(self.connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                """SELECT id FROM city_news_pilot
+                WHERE city = ? AND story = ? AND superseded_by IS NULL""",
+                (notice.script.city.id, notice.script.story_key),
+            ).fetchone()
+            if row is None:
+                return ()
+            record = self._get(conn, row["id"])
+            matched = {source.id for source in notice.sources if source in record.script.sources}
+            if not matched:
+                return ()
+            record.state["invalidated"] = "revoked"
+            record.state["revoked_sources"] = sorted(matched)
+            conn.execute(
+                "UPDATE city_news_pilot SET state = ? WHERE id = ?",
+                (json.dumps(record.state, ensure_ascii=False), row["id"]),
+            )
+            return tuple(sorted(matched))
 
     @staticmethod
     def _get(conn: sqlite3.Connection, run_id: str) -> PilotRun:

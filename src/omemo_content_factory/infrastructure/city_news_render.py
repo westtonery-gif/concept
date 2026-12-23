@@ -18,6 +18,7 @@ from pathlib import Path
 
 from omemo_content_factory.application.city_news import (
     MARK,
+    Beat,
     NewsScript,
     PlanError,
     canonical_json,
@@ -221,23 +222,40 @@ def _captions(cues: tuple[Cue, ...], folder: Path, family: str) -> None:
     )
 
 
+def _card(cache: AssetCache, script: NewsScript, beat: Beat, font: Path, font_hash: str) -> Path:
+    anchor_data = asdict(script.schematic) if beat.visual.startswith("schematic:") else None
+    inputs = [
+        version("pillow"),
+        font_hash,
+        script.city.display_name,
+        script.brand_version,
+        anchor_data,
+        beat.visual,
+        beat.overlay,
+        beat.range_ms[1],
+        script.planned_duration_ms,
+    ]
+    return cache.obtain("frame", inputs, "png", partial(frame, script, beat, font))
+
+
+def preview_diagrams(
+    script: NewsScript, workspace: Path, requested_font: Path | None = None
+) -> dict[str, str]:
+    font = find_font(requested_font)
+    font_hash = sha(font)
+    cache = AssetCache(workspace / "assets")
+    return {
+        beat.id: str(_card(cache, script, beat, font, font_hash))
+        for beat in script.beats
+        if beat.visual.startswith("schematic:")
+    }
+
+
 def _frames(cache: AssetCache, script: NewsScript, font: Path, folder: Path) -> None:
     font_hash = sha(font)
     listing = ["ffconcat version 1.0"]
     for index, beat in enumerate(script.beats, 1):
-        anchor_data = asdict(script.schematic) if beat.visual.startswith("schematic:") else None
-        inputs = [
-            version("pillow"),
-            font_hash,
-            script.city.display_name,
-            script.brand_version,
-            anchor_data,
-            beat.visual,
-            beat.overlay,
-            beat.range_ms[1],
-            script.planned_duration_ms,
-        ]
-        asset = cache.obtain("frame", inputs, "png", partial(frame, script, beat, font))
+        asset = _card(cache, script, beat, font, font_hash)
         name = f"card-{index:02}.png"
         shutil.copyfile(asset, folder / name)
         duration = (beat.range_ms[1] - beat.range_ms[0]) / 1000

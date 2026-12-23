@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import ctypes as c
+import errno
 import hashlib
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -73,9 +76,9 @@ def _latest(store: PilotStore, args: argparse.Namespace) -> None:
         try:
             current = read_plan(args.current)
         except RevokedSourceError as error:
-            if (error.city, error.story) == (script.city.id, script.story_key):
-                store.invalidate(args.run, "revoked")
-            raise
+            if (error.script.city.id, error.script.story_key) == (script.city.id, script.story_key):
+                raise _revocation_result(store, error) from None
+            raise PlanError("Отзыв из другой редакции или события не применён.") from None
         except PlanError:
             # An invalid current source pack cannot authorize export. Do not poison unrelated runs.
             raise PlanError("Текущая версия источников не прошла проверку.") from None
@@ -91,8 +94,17 @@ def _latest(store: PilotStore, args: argparse.Namespace) -> None:
     script.check_time(args.at)
 
 
+def _revocation_result(store: PilotStore, error: RevokedSourceError) -> PlanError:
+    if store.revoke(error):
+        return PlanError(f"{error} Активный выпуск отмечен недействительным.")
+    return PlanError(f"{error} Точная сохранённая версия не найдена; состояние не изменено.")
+
+
 def _plan(store: PilotStore, args: argparse.Namespace) -> None:
-    script = read_plan(args.fixture)
+    try:
+        script = read_plan(args.fixture)
+    except RevokedSourceError as error:
+        raise _revocation_result(store, error) from None
     script.check_time()
     created = store.plan(script)
     _dump(
@@ -119,6 +131,10 @@ def _preview(store: PilotStore, args: argparse.Namespace) -> None:
         state=run.state,
         superseded_by=run.superseded_by,
     )
+    if args.diagrams:
+        from omemo_content_factory.infrastructure.city_news_render import preview_diagrams
+
+        payload["diagram_previews"] = preview_diagrams(script, store.root, args.font)
     _dump(payload)
 
 
@@ -184,33 +200,72 @@ def _export(store: PilotStore, args: argparse.Namespace) -> None:
         review = record.state.get("final_review")
         if not isinstance(review, dict) or review.get("seal") != _seal(record.script, files):
             raise PlanError("Требуется отдельное одобрение конкретного MP4, титров и отчёта.")
-        dest = args.to.resolve()
-        if dest.exists():
-            raise PlanError("Папка экспорта уже существует; чужие файлы не перезаписываются.")
-        dest.mkdir(parents=True, exist_ok=False)
-        for file in FILES:
-            with (dest / file).open("xb") as target, (folder / file).open("rb") as source:
-                shutil.copyfileobj(source, target)
-            if _sha(dest / file) != files[file]:
-                raise PlanError("Экспорт не прошёл контрольную сумму.")
-        (dest / "manifest.json").write_text(
-            canonical_json(
-                {
-                    "city_id": record.script.city.id,
-                    "run_id": args.run,
-                    "synthetic": True,
-                    "destination": DESTINATION,
-                    "watermark": MARK,
-                    "plan_sha256": record.script.digest,
-                    "public_export_allowed": False,
-                    "files": files,
-                    "review": review,
-                }
-            )
-            + "\n",
-            encoding="utf-8",
-        )
+        manifest = {
+            "city_id": record.script.city.id,
+            "run_id": args.run,
+            "synthetic": True,
+            "destination": DESTINATION,
+            "watermark": MARK,
+            "plan_sha256": record.script.digest,
+            "public_export_allowed": False,
+            "files": files,
+            "review": review,
+        }
+        dest = args.to.absolute()
+        _publish_bundle(folder, files, manifest, dest)
     _dump({"export": str(dest), "purpose": DESTINATION})
+
+
+def _publish_bundle(
+    source: Path, files: dict[str, str], manifest: dict[str, object], dest: Path
+) -> None:
+    if dest.exists() or dest.is_symlink():
+        raise PlanError("Папка экспорта уже существует; чужие файлы не перезаписываются.")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    # A failed copy/decode never reserves the user's final path. Staging shares the filesystem.
+    with tempfile.TemporaryDirectory(prefix=".city-news-export-", dir=dest.parent) as tmp:
+        bundle = Path(tmp) / "bundle"
+        bundle.mkdir()
+        for filename, digest in files.items():
+            with (bundle / filename).open("xb") as target, (source / filename).open("rb") as media:
+                shutil.copyfileobj(media, target)
+            if _sha(bundle / filename) != digest:
+                raise PlanError("Экспорт не прошёл контрольную сумму.")
+        (bundle / "manifest.json").write_text(canonical_json(manifest) + "\n", encoding="utf-8")
+        _move_without_replacing(bundle, dest)
+
+
+def _move_without_replacing(source: Path, target: Path) -> None:
+    if os.name == "nt":
+        try:
+            source.rename(target)  # Windows rename fails rather than overwriting the destination.
+        except FileExistsError as error:
+            raise PlanError("Папка экспорта уже существует.") from error
+        return
+    libc = c.CDLL(None, use_errno=True)
+    args = os.fsencode(source), os.fsencode(target)
+    try:
+        if sys.platform == "linux":
+            # AT_FDCWD, RENAME_NOREPLACE
+            move = libc.renameat2
+            move.argtypes = [c.c_int, c.c_char_p, c.c_int, c.c_char_p, c.c_uint]
+            move.restype = c.c_int
+            result = move(-100, args[0], -100, args[1], 1)
+        elif sys.platform == "darwin":
+            # RENAME_EXCL
+            move = libc.renamex_np
+            move.argtypes = [c.c_char_p, c.c_char_p, c.c_uint]
+            move.restype = c.c_int
+            result = move(args[0], args[1], 4)
+        else:
+            raise PlanError("Безопасный атомарный экспорт не поддерживается на этой ОС.")
+    except AttributeError as error:
+        raise PlanError("ОС не поддерживает атомарный экспорт без замены.") from error
+    if result != 0:
+        problem = c.get_errno()
+        if problem == errno.EEXIST:
+            raise PlanError("Папка экспорта уже существует.")
+        raise OSError(problem, os.strerror(problem), str(target))
 
 
 def _reviewer(value: str) -> str:
@@ -231,6 +286,8 @@ def _parser() -> argparse.ArgumentParser:
     plan.add_argument("--offline", action="store_true", required=True)
     preview = commands.add_parser("preview", help="показать источники, схему, состояние и SHA")
     preview.add_argument("run")
+    preview.add_argument("--diagrams", action="store_true", help="собрать локальные PNG схемы")
+    preview.add_argument("--font", type=Path)
     for name in ("approve-plan", "render", "review", "export"):
         command = commands.add_parser(name)
         command.add_argument("run")

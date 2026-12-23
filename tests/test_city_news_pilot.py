@@ -8,7 +8,7 @@ import socket
 from datetime import datetime
 from itertools import pairwise
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import pytest
 
@@ -143,7 +143,15 @@ def test_cli_resume_review_and_safe_local_export(
 
     first = _cli(["plan", str(FIXTURE), "--offline"])
     assert first["created"] and first["external_operations"] == 0
-    assert _cli(["preview", run])["watermark"] == MARK
+    preview = _cli(["preview", run, "--diagrams"])
+    assert preview["watermark"] == MARK
+    assert set(preview["diagram_previews"]) == {"b3", "b4"}
+    assert all(
+        Path(path).read_bytes().startswith(b"\x89PNG")
+        for path in preview["diagram_previews"].values()
+    )
+    assert preview["state"] == {}
+    assert not list((workspace / "assets").glob("*.pcm"))
     assert not _cli(["plan", str(FIXTURE), "--offline"])["created"]
     _cli(["render", run, *current], "Сначала согласуйте")
     _cli(["approve-plan", run, *current, "--sha256", script.digest, "--reviewer", "QA"])
@@ -181,6 +189,22 @@ def test_cli_resume_review_and_safe_local_export(
     _cli(["review", run, *current, "--sha256", result["files"]["preview.mp4"], "--reviewer", "QA"])
     _cli(["export", run, *current, *dest, "--publication"], "нельзя")
     _cli(["export", run, *current, *dest, "--city", "wrong-city"], "не совпадает")
+    original_copy = shutil.copyfileobj
+    copied = 0
+
+    def _fail_second(source: BinaryIO, target: BinaryIO) -> None:
+        nonlocal copied
+        copied += 1
+        if copied == 2:
+            raise OSError("test cutoff after first exported file")
+        original_copy(source, target)
+
+    with monkeypatch.context() as broken:
+        broken.setattr(shutil, "copyfileobj", _fail_second)
+        _cli(["export", run, *current, *dest], "test cutoff")
+    assert copied == 2
+    assert not (tmp_path / "export").exists()
+    assert not list(tmp_path.glob(".city-news-export-*"))
     exported = Path(_cli(["export", run, *current, *dest])["export"])
     manifest = json.loads((exported / "manifest.json").read_text())
     assert manifest["watermark"] == MARK and not manifest["public_export_allowed"]
@@ -225,3 +249,82 @@ def test_source_revisions_disable_old_run(
     assert stored.script.digest == script.digest
     assert stored.superseded_by if reason == "changed" else stored.state["invalidated"] == reason
     assert capsys.readouterr().err
+
+
+def test_plan_imports_exact_revocation_but_ignores_counterfeit_sources(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    workspace = tmp_path / "pilot"
+    script = read_plan(FIXTURE)
+    base = ["--workspace", str(workspace)]
+    plan = ["plan", str(FIXTURE), "--offline"]
+    approval = [
+        "approve-plan",
+        script.run_id,
+        "--city",
+        script.city.id,
+        "--sha256",
+        script.digest,
+        "--reviewer",
+        "QA",
+    ]
+    assert city_news_cli.main([*base, *plan]) == 0
+    assert city_news_cli.main([*base, *approval]) == 0
+    current = tmp_path / "revocation.json"
+    revoke = [*base, "plan", str(current), "--offline"]
+    raw = _input()
+    raw["sources"][0]["revoked"] = True
+
+    def _save() -> None:
+        current.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+
+    original_uri, original_story = raw["sources"][0]["uri"], raw["story_key"]
+    original_text = raw["sources"][0]["excerpt"]
+    for change in ("other-source", "other-story", "other-version", "invalid-diagram"):
+        if change == "other-source":
+            raw["sources"][0]["uri"] = "fixture://training-city/unknown-notice"
+        elif change == "other-story":
+            raw["story_key"] = "fixture:unrelated"
+        elif change == "other-version":
+            raw["sources"][0]["excerpt"] += " Другая версия текста."
+        else:
+            raw["schematic"]["path"] = [[0.5, 0.28], [0.5, 0.72]]
+        _save()
+        assert city_news_cli.main(revoke) == 2
+        assert city_news_cli.main([*base, *approval]) == 0
+        raw["sources"][0]["uri"], raw["story_key"] = original_uri, original_story
+        raw["schematic"]["path"] = None
+        raw["sources"][0]["excerpt"] = original_text
+
+    _save()
+    assert city_news_cli.main(revoke) == 2
+    stored = PilotStore(workspace).history(script.run_id)
+    assert stored.script.digest == script.digest
+    assert stored.state["revoked_sources"] == ["s1"]
+    assert stored.state["invalidated"] == "revoked"
+    assert city_news_cli.main([*base, *approval, "--current", str(FIXTURE)]) == 2
+    assert "просрочен или отозван" in capsys.readouterr().err
+
+
+def test_atomic_export_does_not_replace_empty_race_winner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    content = source / "preview.srt"
+    content.write_text("test", encoding="utf-8")
+    target = tmp_path / "export"
+    move = city_news_cli._move_without_replacing
+
+    def _new_directory(staged: Path, destination: Path) -> None:
+        # Simulate another writer claiming the final name after all files have been copied.
+        destination.mkdir()
+        move(staged, destination)
+
+    monkeypatch.setattr(city_news_cli, "_move_without_replacing", _new_directory)
+    with pytest.raises(PlanError, match="уже существует"):
+        city_news_cli._publish_bundle(
+            source, {content.name: city_news_cli._sha(content)}, {}, target
+        )
+    assert target.is_dir() and not list(target.iterdir())
+    assert not list(tmp_path.glob(".city-news-export-*"))

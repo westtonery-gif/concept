@@ -24,12 +24,6 @@ class PlanError(ValueError):
     """The input, review, or delivery is not safe to advance."""
 
 
-class RevokedSourceError(PlanError):
-    def __init__(self, city: str, story: str, source: str) -> None:
-        self.city, self.story = city, story
-        super().__init__(f"{source}: источник отозван.")
-
-
 @dataclass(frozen=True)
 class CityProfile:
     id: str
@@ -121,6 +115,15 @@ class NewsScript:
         return current
 
 
+class RevokedSourceError(PlanError):
+    """A fully validated synthetic pack containing explicit revocation markers."""
+
+    def __init__(self, script: NewsScript, sources: tuple[Source, ...]) -> None:
+        self.script = script
+        self.sources = sources
+        super().__init__("Источник отозван: " + ", ".join(source.id for source in sources) + ".")
+
+
 def fingerprint(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -193,8 +196,11 @@ def _profile(raw: object) -> CityProfile:
     )
 
 
-def _sources(raw: object, city: CityProfile, clock: datetime, story: str) -> tuple[Source, ...]:
-    sources = []
+def _sources(
+    raw: object, city: CityProfile, clock: datetime
+) -> tuple[tuple[Source, ...], tuple[Source, ...]]:
+    sources: list[Source] = []
+    revoked: list[Source] = []
     for data in _rows(raw, "sources"):
         row = _mapping(data, "source")
         key = _id(row.get("id"), "source.id")
@@ -204,17 +210,21 @@ def _sources(raw: object, city: CityProfile, clock: datetime, story: str) -> tup
             not re.fullmatch(rf"fixture://{re.escape(city.id)}/[a-zA-Z0-9_./-]+", uri)
         ):
             raise PlanError(f"{key}: допустим только учебный источник этого города.")
-        if row.get("revoked", False) is not False:
-            raise RevokedSourceError(city.id, story, key)
+        is_revoked = row.get("revoked", False)
+        if not isinstance(is_revoked, bool):
+            raise PlanError(f"{key}: revoked должен быть true или false.")
         as_of = _str(row.get("as_of"), "source.as_of", 40)
         if local_time(as_of, city.tz) > clock:
             raise PlanError(f"{key}: источник датирован будущим.")
-        sources.append(Source(key, uri, as_of, _str(row.get("excerpt"), "excerpt", 1500), kind))
+        source = Source(key, uri, as_of, _str(row.get("excerpt"), "excerpt", 1500), kind)
+        sources.append(source)
+        if is_revoked:
+            revoked.append(source)
     if len({s.id for s in sources}) != len(sources) or len({s.uri for s in sources}) != len(
         sources
     ):
         raise PlanError("Повтор источника: оставьте один первоисточник, репосты — в aliases.")
-    return tuple(sources)
+    return tuple(sources), tuple(revoked)
 
 
 def _claims(raw: object, sources: dict[str, Source]) -> tuple[Claim, ...]:
@@ -336,7 +346,7 @@ def decode_news(raw: object) -> NewsScript:
     if local_time(valid, city.tz) <= clock:
         raise PlanError("Срок выпуска уже истёк на момент снимка источников.")
     story = _id(row.get("story_key"), "story_key", _STORY)
-    sources = _sources(row.get("sources"), city, clock, story)
+    sources, revoked = _sources(row.get("sources"), city, clock)
     by_source = {s.id: s for s in sources}
     claims = _claims(row.get("claims"), by_source)
     by_claim = {c.id: c for c in claims}
@@ -344,7 +354,7 @@ def decode_news(raw: object) -> NewsScript:
     duration = _integer(row.get("planned_duration_ms"), "planned_duration_ms")
     if not 35000 <= duration <= 50000 or duration % 100:
         raise PlanError("План: 35–50 секунд с шагом 100 мс (точный кадр при 30 fps).")
-    return NewsScript(
+    script = NewsScript(
         story,
         city,
         as_of,
@@ -356,3 +366,6 @@ def decode_news(raw: object) -> NewsScript:
         duration,
         _beats(row.get("beats"), by_claim, diagram, duration),
     )
+    if revoked:
+        raise RevokedSourceError(script, revoked)
+    return script
