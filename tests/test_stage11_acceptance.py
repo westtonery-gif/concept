@@ -372,7 +372,7 @@ def test_s11a_07_a_failing_job_does_not_stop_the_factory(
     with caplog.at_level(logging.ERROR):
         assert factory.page_updated(PAGE)[0] == 202
     [failure] = [r for r in caplog.records if r.levelno == logging.ERROR]
-    assert failure.exc_info is not None
+    assert isinstance(failure.exc_info, tuple)
     assert str(failure.exc_info[1]) == "board unreachable"
     assert _stored(environ) is None
 

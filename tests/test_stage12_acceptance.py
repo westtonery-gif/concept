@@ -387,7 +387,7 @@ def test_s12a_07_a_crash_during_brief_intake_leaves_a_managed_run_the_next_trigg
         assert dying.page_updated()[0] == 202
 
     [failure] = [record for record in caplog.records if record.levelno == logging.ERROR]
-    assert failure.exc_info is not None and isinstance(failure.exc_info[1], _CrashError)
+    assert isinstance(failure.exc_info, tuple) and isinstance(failure.exc_info[1], _CrashError)
     crashed = _run(environ)
     assert (crashed.status, crashed.tasks) == (Q, ())
     assert dying.silent()

@@ -25,10 +25,14 @@ classifiers = [
 # SDK 1.x removed the request transformer exercised by our provider contract tests.
 dependencies = ["anthropic>=0.40,<1", "cryptography>=42"]
 
+[project.scripts]
+city-news = "omemo_content_factory.infrastructure.city_news_cli:main"
+
 [project.optional-dependencies]
 youtube = ["google-api-python-client>=2,<3", "google-auth-oauthlib>=1.2,<2"]
 # Local speech (ADR-0085): not in `dependencies`, a machine that never speaks does not need them.
 tts = ["kokoro-onnx>=0.4"]
+city-news = ["pillow>=12,<14", "espeakng-loader>=0.2,<1", "tzdata>=2025.2"]
 dev = [
     "ruff>=0.6",
     "mypy>=1.11",
